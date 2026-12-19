@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Smart Cart Scanner</title>
+<style>
+  :root { --bg:#0b0f14; --card:#151b23; --text:#f2f5f8; --muted:#97a3b0; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; min-height:100%; background:var(--bg); color:var(--text);
+    font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+  body { padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px);
+    display:flex; flex-direction:column; max-width:760px; margin:0 auto; }
+  #cam { position:relative; height:46vh; min-height:240px; background:#000; overflow:hidden; }
+  video { width:100%; height:100%; object-fit:cover; display:block; }
+  #guide { position:absolute; inset:18% 8%; border:3px solid rgba(255,255,255,.75); border-radius:14px; pointer-events:none; }
+  #startBtn { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); padding:16px 26px;
+    font-size:18px; font-weight:700; border:0; border-radius:14px; background:var(--ok); color:#04210f; cursor:pointer; }
+  #status { position:absolute; left:0; right:0; bottom:0; padding:6px 12px; font-size:13px; background:rgba(0,0,0,.55); color:var(--muted); }
+  #link { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 12px 0; padding:10px 12px; border-radius:14px; background:var(--card); }
+  #link label { font-size:14px; color:var(--muted); }
+  #cartIp { flex:1; min-width:150px; padding:8px 10px; border-radius:10px; border:1px solid #33425a; background:#0b0f14; color:var(--text); font-size:16px; }
+  button.small { padding:8px 14px; border-radius:10px; border:1px solid #33425a; background:transparent; color:var(--text); font-size:14px; cursor:pointer; }
+  #linkState { width:100%; font-size:13px; color:var(--muted); }
+  #linkState.good { color:var(--ok); } #linkState.bad { color:var(--bad); }
+  #result { margin:12px; padding:14px 16px; border-radius:14px; background:var(--card); min-height:70px; font-size:20px; font-weight:700; }
+  #result small { display:block; margin-top:4px; font-size:13px; font-weight:400; color:var(--muted); word-break:break-all; }
+  #result.ok { background:#12351f; outline:2px solid var(--ok); }
+  #result.removed { background:#3b1420; outline:2px solid #e11d48; }
+  #result.unknown { background:#3a2a0c; outline:2px solid var(--warn); }
+  #result.error { background:#3b1414; outline:2px solid var(--bad); }
+  #bar { display:flex; justify-content:space-between; align-items:center; margin:0 12px 8px; color:var(--muted); font-size:14px; }
+  #log { margin:0 12px 12px; padding:6px 14px; border-radius:14px; background:var(--card); max-height:28vh; overflow:auto; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid #243040; font-size:15px; }
+  .row:last-child { border-bottom:0; }
+  .row span:last-child { color:var(--muted); white-space:nowrap; }
+  .empty { color:var(--muted); padding:12px 0; }
+</style>
+</head>
+<body>
+<div id="cam">
+  <video id="v" playsinline muted autoplay></video>
+  <div id="guide"></div>
+  <button id="startBtn">Tap to start scanner</button>
+  <div id="status">Camera off</div>
+</div>
+
+<div id="link">
+  <label for="cartIp">Cart IP</label>
+  <input id="cartIp" type="text" inputmode="decimal" placeholder="e.g. 192.168.1.50" autocomplete="off">
+  <button id="saveIp" class="small">Save &amp; test</button>
+  <div id="linkState">Enter the IP shown on the cart screen (or in the Serial Monitor), then press Save &amp; test.</div>
+</div>
+
+<div id="result">Show a barcode to the camera<small>Hold the barcode inside the white frame, bars vertical or sideways</small></div>
+<div id="bar"><span id="count">Scans sent: 0</span><button id="clear" class="small">Clear list</button></div>
+<div id="log"><div class="empty">Nothing scanned yet</div></div>
+
+<!-- Fallback decoder for browsers without the built-in BarcodeDetector -->
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+// ---------------------------------------------------------------- settings
+const REPEAT_GAP_MS = 1500;      // same barcode must leave the view this long before it is sent again
+const REQUEST_TIMEOUT_MS = 3000; // give up if the cart does not answer
+const STORE_KEY = "smartcart_ip";
+
+// ---------------------------------------------------------------- helpers
+function normalize(raw) { raw = String(raw).trim(); return /^\d{12}$/.test(raw) ? "0" + raw : raw; }   // UPC-A -> EAN-13
+function validEAN13(c) {
+  if (!/^\d{13}$/.test(c)) return false;
+  let s = 0;
+  for (let i = 0; i < 12; i++) s += Number(c[i]) * (i % 2 ? 3 : 1);
+  return (10 - (s % 10)) % 10 === Number(c[12]);
+}
+function validHost(h) { return /^[0-9A-Za-z.\-]+(:\d{1,5})?$/.test(h); }
+
+const $ = id => document.getElementById(id);
+let lastCode = "", lastSeen = 0, audioCtx = null, sentCount = 0, cartIp = "";
+
+function loadIp() { try { return localStorage.getItem(STORE_KEY) || ""; } catch (e) { return ""; } }
+function saveIp(v) { try { localStorage.setItem(STORE_KEY, v); } catch (e) {} }
+
+function beep(freq) {
+  try {
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination);
+    g.gain.setValueAtTime(0.15, audioCtx.currentTime);
+    o.start(); o.stop(audioCtx.currentTime + 0.12);
+  } catch (e) {}
+}
+
+function showResult(cls, title, detail) {
+  const box = $("result");
+  box.className = cls;
+  box.textContent = "";
+  box.appendChild(document.createTextNode(title));
+  const s = document.createElement("small");
+  s.textContent = detail || "";
+  box.appendChild(s);
+}
+
+function addLog(left, right) {
+  const log = $("log");
+  const empty = log.querySelector(".empty");
+  if (empty) empty.remove();
+  const r = document.createElement("div");
+  r.className = "row";
+  const a = document.createElement("span"); a.textContent = left;
+  const b = document.createElement("span"); b.textContent = right;
+  r.append(a, b);
+  log.insertBefore(r, log.firstChild);
+  while (log.children.length > 30) log.removeChild(log.lastChild);
+}
+
+function setLinkState(text, cls) { const el = $("linkState"); el.textContent = text; el.className = cls || ""; }
+
+// ---------------------------------------------------------------- talk to the ESP32-S3 cart
+async function cartFetch(path) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch("http://" + cartIp + path, { cache: "no-store", signal: ctl.signal });
+  } finally { clearTimeout(timer); }
+}
+
+async function testLink() {
+  if (!cartIp) { setLinkState("Enter the cart IP first.", "bad"); return; }
+  setLinkState("Testing " + cartIp + " ...", "");
+  try {
+    const r = await cartFetch("/");
+    if (r.ok) setLinkState("Connected to the cart at " + cartIp, "good");
+    else setLinkState("Cart answered with an error (" + r.status + ")", "bad");
+  } catch (e) {
+    setLinkState("Cannot reach " + cartIp + ". Same WiFi? Correct IP? (Chrome may ask permission for local network access: Allow)", "bad");
+  }
+}
+
+async function sendToCart(code) {
+  try {
+    const r = await cartFetch("/scan?code=" + encodeURIComponent(code));
+    const j = await r.json();
+    sentCount++; $("count").textContent = "Scans sent: " + sentCount;
+    const total = (typeof j.total === "number") ? "Cart total: Rs " + j.total.toFixed(2) : "";
+    if (j.status === "added")            { showResult("ok", "\u2713 Added: " + j.name, total + "  |  " + code); addLog("+ " + j.name, code); beep(880); if (navigator.vibrate) navigator.vibrate(80); }
+    else if (j.status === "removed")     { showResult("removed", "\u2212 Removed: " + j.name, total + "  |  " + code); addLog("\u2212 " + j.name, code); beep(660); }
+    else if (j.status === "not_in_cart") { showResult("unknown", j.name + " is not in the cart", code); addLog("not in cart: " + j.name, code); beep(300); }
+    else if (j.status === "unknown")     { showResult("unknown", "Unknown item", code + " is not in the cart's product list"); addLog("unknown", code); beep(300); }
+    else if (j.status === "duplicate")   { /* same item still in view: ignore */ }
+    else                                 { showResult("error", "Cart rejected the barcode", code); }
+    setLinkState("Connected to the cart at " + cartIp, "good");
+  } catch (e) {
+    showResult("error", "Cannot reach the cart at " + cartIp, "Check WiFi, the IP, and that the cart is switched on");
+    setLinkState("Cannot reach " + cartIp, "bad");
+    beep(200);
+  }
+}
+
+// ---------------------------------------------------------------- a barcode was decoded
+function onCode(raw) {
+  const code = normalize(raw);
+  if (!validEAN13(code)) return;                      // wrong read -> ignore
+  if (!cartIp) {                                      // not remembered as "seen", so the first scan after setting the IP still works
+    showResult("error", "Set the cart IP first", "Type the IP of the ESP32-S3 above and press Save & test");
+    return;
+  }
+  const now = Date.now();
+  const isNew = code !== lastCode || now - lastSeen > REPEAT_GAP_MS;
+  lastSeen = now;
+  if (!isNew) return;                                 // same item still in front of the camera
+  lastCode = code;
+  sendToCart(code);
+}
+
+// ---------------------------------------------------------------- camera + decoding
+async function start() {
+  $("startBtn").style.display = "none";
+  $("status").textContent = "Starting camera...";
+  try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+
+  const constraints = { audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } } };
+  const video = $("v");
+
+  let useNative = false;
+  if ("BarcodeDetector" in window) {
+    try { useNative = (await BarcodeDetector.getSupportedFormats()).includes("ean_13"); } catch (e) {}
+  }
+
+  try {
+    if (useNative) {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      video.srcObject = stream;
+      await video.play();
+      try {                                           // ask for continuous autofocus where supported
+        const track = stream.getVideoTracks()[0];
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        if (caps.focusMode && caps.focusMode.includes("continuous"))
+          await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+      } catch (e) {}
+      const detector = new BarcodeDetector({ formats: ["ean_13", "upc_a"] });
+      $("status").textContent = "Scanning (built-in detector)";
+      const loop = async () => {
+        try { const found = await detector.detect(video); found.forEach(b => onCode(b.rawValue)); } catch (e) {}
+        setTimeout(loop, 40);
+      };
+      loop();
+    } else if (window.ZXing) {
+      const hints = new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.UPC_A]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      const reader = new ZXing.BrowserMultiFormatReader(hints, 40);
+      await reader.decodeFromConstraints(constraints, video, (res) => { if (res) onCode(res.getText()); });
+      $("status").textContent = "Scanning (ZXing)";
+    } else {
+      $("status").textContent = "No barcode decoder available. Check your internet connection (the ZXing script could not load).";
+    }
+  } catch (e) {
+    $("status").textContent = "Camera error: " + (e && e.message ? e.message : e);
+    $("startBtn").style.display = "";
+  }
+}
+
+// ---------------------------------------------------------------- buttons
+$("startBtn").addEventListener("click", start);
+$("saveIp").addEventListener("click", () => {
+  const v = $("cartIp").value.trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (!validHost(v)) { setLinkState("That does not look like an IP address.", "bad"); return; }
+  cartIp = v; $("cartIp").value = v; saveIp(v); testLink();
+});
+$("cartIp").addEventListener("keydown", e => { if (e.key === "Enter") $("saveIp").click(); });
+$("clear").addEventListener("click", () => {
+  $("log").innerHTML = '<div class="empty">Nothing scanned yet</div>';
+  sentCount = 0; lastCode = ""; $("count").textContent = "Scans sent: 0";
+  showResult("", "Show a barcode to the camera", "Hold the barcode inside the white frame, bars vertical or sideways");
+});
+
+(function init() {
+  const fromUrl = new URLSearchParams(location.search).get("ip");      // optional: new3.html?ip=192.168.1.50
+  cartIp = (fromUrl && validHost(fromUrl)) ? fromUrl : loadIp();
+  if (cartIp) { $("cartIp").value = cartIp; testLink(); }
+})();
+</script>
+</body>
+</html>
